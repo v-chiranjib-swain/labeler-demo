@@ -1,0 +1,84 @@
+name: Different target PR demonstration
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  demonstrate:
+    if: github.event.pull_request.head.ref == 'demo-event-branch-test'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare temporary branch rules
+        run: |
+          cat > branch-rules.yml <<'EOF'
+          demo-target-head-match:
+            - head-branch: '^demo-target-branch-test$'
+          demo-event-head-match:
+            - head-branch: '^demo-event-branch-test$'
+          demo-target-base-match:
+            - base-branch: '^demo-base-branch-test$'
+          demo-event-base-match:
+            - base-branch: '^main$'
+          EOF
+      - name: Check both PRs before labeling
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          for number in "$EVENT_PR" 40; do
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq '"PR #\(.number): head=\(.head.ref), base=\(.base.ref)"'
+            gh api "repos/$GITHUB_REPOSITORY/issues/$number/labels" \
+              | jq -e 'map(.name) | all(.[]; startswith("demo-target-") or startswith("demo-event-") | not)'
+          done
+      - name: Run the proposed action against the target PR
+        id: label
+        uses: EnesKartal/labeler@e0d34e0cf0545a5c13f9d026b69c1a02d614b712
+        with:
+          configuration-path: branch-rules.yml
+          pr-number: '40'
+      - name: Verify actual labels and action output
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          NEW_LABELS: ${{ steps.label.outputs.new-labels }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/40/labels" > "$RUNNER_TEMP/target-labels.json"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$EVENT_PR/labels" > "$RUNNER_TEMP/event-labels.json"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync, appendFileSync} from 'node:fs';
+
+          const names = path => JSON.parse(readFileSync(path)).map(label => label.name);
+          const targetLabels = names(`${process.env.RUNNER_TEMP}/target-labels.json`);
+          const eventLabels = names(`${process.env.RUNNER_TEMP}/event-labels.json`);
+          const newLabels = process.env.NEW_LABELS.split(',').filter(Boolean);
+          const expected = ['demo-target-head-match', 'demo-target-base-match'];
+          const unexpected = ['demo-event-head-match', 'demo-event-base-match'];
+          for (const label of expected) {
+            assert(targetLabels.includes(label), `Target PR is missing ${label}`);
+            assert(newLabels.includes(label), `Action output is missing ${label}`);
+          }
+          for (const label of unexpected) {
+            assert(!targetLabels.includes(label), `Target PR unexpectedly has ${label}`);
+            assert(!newLabels.includes(label), `Action unexpectedly added ${label}`);
+          }
+          for (const label of [...expected, ...unexpected]) {
+            assert(!eventLabels.includes(label), `Event PR unexpectedly has ${label}`);
+          }
+          const report = [
+            '## Different target PR: full action test',
+            `The real pull request event came from PR #${process.env.EVENT_PR} (head demo-event-branch-test, base main).`,
+            'The action was explicitly configured to label PR #40 (head demo-target-branch-test, base demo-base-branch-test).',
+            `The action reported new labels: ${newLabels.join(', ')}.`,
+            'The target-head and target-base labels were added to PR #40.',
+            'Neither event-branch label was added, and the event PR received none of the test labels.'
+          ].join('\n');
+          console.log(report);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
+          NODE
